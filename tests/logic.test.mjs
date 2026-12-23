@@ -5,8 +5,9 @@ import { levelIndex } from '../web/js/eaqi.js';
 import { warsawLocalToUnix, hourLabel, relativeHourLabel } from '../web/js/time.js';
 import { adviceNow, hourAdvice, gasAlerts, homeReference } from '../web/js/advice.js';
 import { precipKind, precipText, roadFlags } from '../web/js/weather.js';
-import { parseGiosSeries, appendHistory } from '../scripts/update-data.mjs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { parseGiosSeries, appendHistory, snapshotForecast } from '../scripts/update-data.mjs';
+import { parseAir } from '../web/js/api.js';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -156,4 +157,49 @@ test('Архив измерений: повторный запуск допис�
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// Ответ Open-Meteo на 24 часа от start; fill(i) — значение для всех загрязнителей.
+const airResponse = (start, fill) => {
+  const time = Array.from({ length: 24 }, (_, i) => start + i * 3600);
+  const row = time.map((_, i) => fill(i));
+  return { time, pm2_5: row, pm10: row, ozone: row, nitrogen_dioxide: row };
+};
+
+test('Прогноз из нулей: часы становятся пропусками, пустой прогноз — ошибкой', () => {
+  const start = 1797310800;
+  const now = start + 600;
+  assert.throws(() => parseAir(airResponse(start, () => 0), now), /пустой/);
+  assert.throws(() => parseAir(airResponse(start, () => null), now), /пустой/);
+  // Прошедшие часы хорошие, а впереди одни нули — тоже ошибка.
+  assert.throws(() => parseAir(airResponse(start - 12 * 3600, (i) => (i < 12 ? 9 : 0)), now), /пустой/);
+  // Нули только в прошлом: сегодняшний прогноз остаётся.
+  const mixed = parseAir(airResponse(start - 12 * 3600, (i) => (i < 12 ? 0 : 9)), now);
+  assert.deepEqual(mixed[0], { time: start - 12 * 3600, pm25: null, pm10: null, o3: null, no2: null });
+  assert.equal(mixed[12].pm25, 9);
+  // Ноль у одного загрязнителя возможен и не трогается.
+  const single = parseAir({ ...airResponse(start, () => 7), ozone: Array(24).fill(0) }, now);
+  assert.equal(single[0].o3, 0);
+  assert.equal(single[0].pm25, 7);
+});
+
+test('Снимок прогноза: нули не сохраняются, следующий запуск пробует снова', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aw-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const now = 1797310800 + 600; // 15.12.2026, 06:10 по Варшаве
+  let fill = () => 0;
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    json: async () => ({ latitude: 53.1, longitude: 23.2, hourly: airResponse(1797310800, fill) }),
+  }));
+  await assert.rejects(snapshotForecast(dir, now), /пустой/);
+  fill = (i) => (i === 5 ? 0 : 8);
+  await assert.rejects(snapshotForecast(dir, now), /пустые часы/);
+  await assert.rejects(readdir(path.join(dir, 'history')), { code: 'ENOENT' });
+  fill = () => 8;
+  const file = await snapshotForecast(dir, now + 1800);
+  const saved = JSON.parse(await readFile(file, 'utf8')).locations.bialystok;
+  assert.equal(saved.time.length, 24);
+  assert.equal(saved.time.length, saved.nitrogen_dioxide.length);
+  assert.equal(saved.pm2_5[0], 8);
 });

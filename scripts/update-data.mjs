@@ -14,7 +14,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { STATIONS, LOCATIONS, TIME_ZONE } from '../web/js/config.js';
 import { warsawLocalToUnix, warsawParts } from '../web/js/time.js';
-import { airUrl } from '../web/js/api.js';
+import { airUrl, parseAir } from '../web/js/api.js';
 
 const GIOS_DATA = 'https://api.gios.gov.pl/pjp-api/v1/rest/data/getData/';
 const KEEP_HOURS = 72;
@@ -141,7 +141,7 @@ export async function appendHistory(store, stations) {
 }
 
 // Раз в день (первый запуск после 06:00 по Варшаве) сохраняем прогноз CAMS на 48 ч вперёд.
-async function snapshotForecast(store, nowSec) {
+export async function snapshotForecast(store, nowSec) {
   const p = warsawParts(nowSec);
   if (p.hour < 6) return null;
   const day = `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
@@ -151,15 +151,17 @@ async function snapshotForecast(store, nowSec) {
   const snapshot = { fetchedAt: new Date(nowSec * 1000).toISOString(), model: 'CAMS Europe via Open-Meteo', locations: {} };
   for (const [key, loc] of Object.entries(LOCATIONS)) {
     const json = await fetchJson(airUrl(loc));
-    const h = json.hourly;
-    const keep = h.time.map((t, i) => [t, i]).filter(([t]) => t >= nowSec - 3600);
+    const hours = parseAir(json.hourly, nowSec).filter((h) => h.time >= nowSec - 3600);
+    // Снимок за день пишется один раз, поэтому с пропусками его не сохраняем:
+    // следующий запуск через полчаса попробует снова.
+    if (hours.some((h) => h.pm25 == null)) throw new Error(`в прогнозе есть пустые часы (${key})`);
     snapshot.locations[key] = {
       grid: { lat: json.latitude, lon: json.longitude },
-      time: keep.map(([t]) => t),
-      pm2_5: keep.map(([, i]) => h.pm2_5[i]),
-      pm10: keep.map(([, i]) => h.pm10[i]),
-      ozone: keep.map(([, i]) => h.ozone[i]),
-      nitrogen_dioxide: keep.map(([, i]) => h.nitrogen_dioxide[i]),
+      time: hours.map((h) => h.time),
+      pm2_5: hours.map((h) => h.pm25),
+      pm10: hours.map((h) => h.pm10),
+      ozone: hours.map((h) => h.o3),
+      nitrogen_dioxide: hours.map((h) => h.no2),
     };
   }
   await mkdir(dir, { recursive: true });
