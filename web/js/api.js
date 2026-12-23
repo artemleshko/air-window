@@ -104,10 +104,27 @@ function weatherUrl(loc) {
   return `https://api.open-meteo.com/v1/forecast?${params}`;
 }
 
+// Иногда источник вместо прогноза присылает нули (так было 15.12.2026). Ровно ноль сразу
+// у всех загрязнителей в реальном воздухе не бывает — это пропуск, а не «чистый воздух».
+const isBlankHour = (h) => Object.keys(AIR_MAPPING).every((key) => h[key] === 0);
+
+// Ответ Open-Meteo → часы прогноза; пустые часы становятся null (на экране «—»).
+// Если с текущего часа и дальше нет ни одного значения PM2.5 — ошибка: страница покажет
+// прошлый удачный прогноз с пометкой, а сборщик не сохранит снимок.
+export function parseAir(hourly, nowSec) {
+  const hours = toHours(hourly, AIR_MAPPING).map((h) => (isBlankHour(h)
+    ? { time: h.time, ...Object.fromEntries(Object.keys(AIR_MAPPING).map((key) => [key, null])) }
+    : h));
+  if (!hours.some((h) => h.time > nowSec - 3600 && h.pm25 != null)) {
+    throw new Error('Прогноз воздуха пустой: источник прислал нули или пропуски');
+  }
+  return hours;
+}
+
 export function loadAir(locKey) {
   return withCache(`air:${locKey}`, async () => {
     const json = await fetchJson(airUrl(LOCATIONS[locKey]));
-    return { hours: toHours(json.hourly, AIR_MAPPING), grid: { lat: json.latitude, lon: json.longitude } };
+    return { hours: parseAir(json.hourly, Date.now() / 1000), grid: { lat: json.latitude, lon: json.longitude } };
   });
 }
 
